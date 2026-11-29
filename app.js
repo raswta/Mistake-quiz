@@ -36,6 +36,80 @@
     try { return await fn(); } finally { btn.disabled = false; btn.textContent = old; }
   }
 
+  /* ---------- local-first store (works offline) ---------- */
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() :
+    "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16)));
+
+  const Store = {
+    d: { subjects: [], folders: [], mistakes: [] },
+    q: [],
+    busy: false,
+    open() {
+      const g = (n, def) => { try { return JSON.parse(localStorage.getItem("mq_" + n + "_" + user)) || def; } catch (e) { return def; } };
+      this.d = g("data", { subjects: [], folders: [], mistakes: [] });
+      this.q = g("q", []);
+    },
+    save() {
+      try {
+        localStorage.setItem("mq_data_" + user, JSON.stringify(this.d));
+        localStorage.setItem("mq_q_" + user, JSON.stringify(this.q));
+      } catch (e) { toast("Phone storage is full.", true); }
+    },
+    add(table, row) {
+      row = Object.assign({ id: uuid(), username: user, created_at: new Date().toISOString() }, row);
+      this.d[table].push(row);
+      this.q.push({ op: "insert", table, row });
+      this.save(); this.flush();
+      return row;
+    },
+    update(table, id, patch) {
+      const r = this.d[table].find((x) => x.id === id);
+      if (r) Object.assign(r, patch);
+      this.q.push({ op: "update", table, id, patch });
+      this.save(); this.flush();
+    },
+    remove(table, id) {
+      const d = this.d;
+      if (table === "subjects") {
+        const fids = d.folders.filter((f) => f.subject_id === id).map((f) => f.id);
+        d.mistakes = d.mistakes.filter((m) => !fids.includes(m.folder_id));
+        d.folders = d.folders.filter((f) => f.subject_id !== id);
+      }
+      if (table === "folders") d.mistakes = d.mistakes.filter((m) => m.folder_id !== id);
+      d[table] = d[table].filter((x) => x.id !== id);
+      this.q.push({ op: "delete", table, id });
+      this.save(); this.flush();
+    },
+    async flush() {
+      if (this.busy || !navigator.onLine) return;
+      this.busy = true;
+      try {
+        while (this.q.length) {
+          const j = this.q[0];
+          let res;
+          if (j.op === "insert") res = await sb.from(j.table).insert(j.row);
+          else if (j.op === "update") res = await sb.from(j.table).update(j.patch).eq("id", j.id).eq("username", user);
+          else res = await sb.from(j.table).delete().eq("id", j.id).eq("username", user);
+          // network problem: keep the job and try again later
+          if (res.error && (!navigator.onLine || /fetch|network/i.test(res.error.message))) break;
+          this.q.shift(); this.save();
+        }
+      } catch (e) { /* try again next time */ } finally { this.busy = false; }
+    },
+    async sync() {
+      await this.flush();
+      if (this.q.length || !navigator.onLine) return false;
+      try {
+        const [s, f, m] = await Promise.all(["subjects", "folders", "mistakes"].map((t) =>
+          sb.from(t).select("*").eq("username", user).order("created_at", { ascending: true })));
+        if (s.error || f.error || m.error || this.q.length) return false;
+        this.d = { subjects: s.data, folders: f.data, mistakes: m.data };
+        this.save();
+        return true;
+      } catch (e) { return false; }
+    }
+  };
+
   /* ---------- header ---------- */
   function renderBar(active) {
     const box = $("#userbox"), nav = $("#nav");
@@ -51,6 +125,7 @@
   }
 
   function logout() {
+    if (Store.q.length && !confirm("Some changes are not synced yet and need internet. Log out anyway? They stay on this device.")) return;
     localStorage.removeItem("mq_user");
     sessionStorage.removeItem("mq_apw");
     user = null; adminPw = "";
@@ -88,6 +163,7 @@
   async function login(raw, pw) {
     const name = raw.trim().toLowerCase();
     if (!/^[a-z0-9_]{3,24}$/.test(name)) throw new Error("Use 3 to 24 characters: English letters, numbers or underscore.");
+    if (!navigator.onLine) throw new Error("Signing in needs internet the first time.");
     if (name === ADMIN) {
       if (!pw) throw new Error("Enter the admin password.");
       const { data, error } = await sb.rpc("admin_check", { p_username: name, p_password: pw });
@@ -99,20 +175,19 @@
       if (error) throw new Error("Could not reach the database. Check config.js and the SQL setup.");
     }
     user = name; localStorage.setItem("mq_user", name);
+    Store.open();
+    await Store.sync();
     showSubjects();
   }
 
   /* ---------- subjects ---------- */
   const FIELDS = { math: "Math", physics: "Physics", biology: "Biology", chemistry: "Chemistry", more: "More" };
   const fieldOptions = (sel) => Object.keys(FIELDS).map((k) => '<option value="' + k + '"' + (k === sel ? " selected" : "") + ">" + FIELDS[k] + "</option>").join("");
-  const countOf = (row) => (row && row[0] ? row[0].count : 0);
 
-  async function showSubjects() {
+  function showSubjects() {
     renderBar("subjects");
-    loading("Loading your subjects...");
-    const { data, error } = await sb.from("subjects").select("id,name,field,created_at,folders(count)")
-      .eq("username", user).order("created_at", { ascending: true });
-    if (error) { app.innerHTML = '<div class="empty">Could not load subjects.</div>'; return fail(error); }
+    const data = Store.d.subjects.slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const cnt = (id) => Store.d.folders.filter((f) => f.subject_id === id).length;
 
     app.innerHTML =
       "<h2>My subjects</h2>" +
@@ -121,31 +196,27 @@
       '<button class="btn primary" id="sb">Add subject</button></form>' +
       (data.length
         ? '<div class="grid">' + data.map((s) => {
-            const n = countOf(s.folders);
+            const n = cnt(s.id);
             return '<div class="card folder subj" data-id="' + s.id + '"><button class="open" data-act="open"><h3>' + esc(s.name) + "</h3>" +
               '<span class="tag">' + FIELDS[s.field] + '</span><span class="muted">' + n + (n === 1 ? " folder" : " folders") + "</span></button>" +
               '<div class="tools"><button class="btn small ghost" data-act="edit">Rename</button><button class="btn small ghost" data-act="del">Delete</button></div></div>';
           }).join("") + "</div>"
         : '<div class="empty">No subjects yet. Add your first one above, then pick its field (Math, Physics, Biology, Chemistry or More).</div>');
 
-    $("#ns").onsubmit = async (e) => {
+    $("#ns").onsubmit = (e) => {
       e.preventDefault();
       const name = $("#sn").value.trim();
       if (!name) return;
-      await withBusy($("#sb"), "Adding...", async () => {
-        const { error: er } = await sb.from("subjects").insert({ username: user, name, field: $("#sf").value });
-        if (er) return fail(er, "Could not add the subject.");
-        showSubjects();
-      });
+      Store.add("subjects", { name, field: $("#sf").value });
+      showSubjects();
     };
 
     app.querySelectorAll(".subj").forEach((card) => {
       const s = data.find((z) => z.id === card.dataset.id);
       card.querySelector('[data-act="open"]').onclick = () => showSubject(s.id);
-      card.querySelector('[data-act="del"]').onclick = async () => {
+      card.querySelector('[data-act="del"]').onclick = () => {
         if (!confirm('Delete the subject "' + s.name + '" with all its folders and mistakes?')) return;
-        const { error: er } = await sb.from("subjects").delete().eq("id", s.id).eq("username", user);
-        if (er) return fail(er);
+        Store.remove("subjects", s.id);
         showSubjects();
       };
       card.querySelector('[data-act="edit"]').onclick = () => {
@@ -153,12 +224,11 @@
           '<label>Field<select>' + fieldOptions(s.field) + '</select></label>' +
           '<div class="row"><button class="btn small primary">Save</button><button type="button" class="btn small ghost" data-c>Cancel</button></div></form>';
         card.querySelector("[data-c]").onclick = showSubjects;
-        card.querySelector("form").onsubmit = async (e) => {
+        card.querySelector("form").onsubmit = (e) => {
           e.preventDefault();
           const name = card.querySelector("input").value.trim();
           if (!name) return;
-          const { error: er } = await sb.from("subjects").update({ name, field: card.querySelector("select").value }).eq("id", s.id).eq("username", user);
-          if (er) return fail(er, "Could not save.");
+          Store.update("subjects", s.id, { name, field: card.querySelector("select").value });
           showSubjects();
         };
       };
@@ -166,15 +236,13 @@
   }
 
   /* ---------- one subject: folders + quiz setup ---------- */
-  async function showSubject(id) {
+  function showSubject(id) {
     renderBar("subjects");
-    loading("Opening subject...");
-    const s = await sb.from("subjects").select("*").eq("id", id).eq("username", user).maybeSingle();
-    if (s.error || !s.data) { toast("Subject not found.", true); return showSubjects(); }
-    const f = await sb.from("folders").select("id,name,created_at,mistakes(count)").eq("subject_id", id).order("created_at", { ascending: true });
-    if (f.error) { toast("Could not load folders.", true); return showSubjects(); }
-    const subject = s.data, folders = f.data;
-    const total = folders.reduce((a, x) => a + countOf(x.mistakes), 0);
+    const subject = Store.d.subjects.find((x) => x.id === id);
+    if (!subject) return showSubjects();
+    const mcount = (fid) => Store.d.mistakes.filter((m) => m.folder_id === fid).length;
+    const folders = Store.d.folders.filter((x) => x.subject_id === id).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const total = folders.reduce((a, x) => a + mcount(x.id), 0);
 
     app.innerHTML =
       '<button class="btn small ghost" id="back">Back to subjects</button>' +
@@ -183,7 +251,7 @@
       '<button class="btn primary" id="fb">Add folder</button></form>' +
       (folders.length
         ? '<div class="grid">' + folders.map((x) => {
-            const n = countOf(x.mistakes);
+            const n = mcount(x.id);
             return '<button class="card folder" data-id="' + x.id + '"><h3>' + esc(x.name) + '</h3><span class="muted">' + n + (n === 1 ? " mistake" : " mistakes") + "</span></button>";
           }).join("") + "</div>"
         : '<div class="empty">No folders in this subject yet. Add one above.</div>') +
@@ -195,7 +263,7 @@
           '<label>Timer<select id="qt"><option value="0">No timer</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option></select></label></div>' +
           '<p style="margin-bottom:.5rem"><strong>Folders in the quiz</strong></p>' +
           folders.map((x) => {
-            const n = countOf(x.mistakes);
+            const n = mcount(x.id);
             return '<label class="chk"><input type="checkbox" value="' + x.id + '"' + (n ? " checked" : " disabled") + "> " + esc(x.name) + ' <span class="muted">(' + n + ")</span></label>";
           }).join("") +
           '<div style="margin-top:.8rem"><button class="btn primary" id="qs">Start quiz</button></div>'
@@ -203,15 +271,12 @@
       "</section>";
 
     $("#back").onclick = showSubjects;
-    $("#addf").onsubmit = async (e) => {
+    $("#addf").onsubmit = (e) => {
       e.preventDefault();
       const name = $("#fn").value.trim();
       if (!name) return;
-      await withBusy($("#fb"), "Adding...", async () => {
-        const { error } = await sb.from("folders").insert({ subject_id: id, username: user, name });
-        if (error) return fail(error, "Could not add the folder.");
-        showSubject(id);
-      });
+      Store.add("folders", { subject_id: id, name });
+      showSubject(id);
     };
     app.querySelectorAll(".folder").forEach((b) => { b.onclick = () => showFolder(b.dataset.id); });
     if (total) {
@@ -221,15 +286,12 @@
   }
 
   /* ---------- one folder: mistakes ---------- */
-  async function showFolder(id) {
+  function showFolder(id) {
     renderBar("subjects");
-    loading("Opening folder...");
-    const f = await sb.from("folders").select("*,subjects(name,field)").eq("id", id).eq("username", user).maybeSingle();
-    if (f.error || !f.data) { toast("Folder not found.", true); return showSubjects(); }
-    const m = await sb.from("mistakes").select("*").eq("folder_id", id).order("created_at", { ascending: false });
-    if (m.error) { toast("Could not load mistakes.", true); return showSubjects(); }
-    const folder = f.data, items = m.data;
-    const subjName = folder.subjects ? folder.subjects.name : "this subject";
+    const folder = Store.d.folders.find((x) => x.id === id);
+    if (!folder) return showSubjects();
+    const subjName = (Store.d.subjects.find((s) => s.id === folder.subject_id) || {}).name || "this subject";
+    const items = Store.d.mistakes.filter((m) => m.folder_id === id).sort((a, b) => b.created_at.localeCompare(a.created_at));
     const toSubject = () => showSubject(folder.subject_id);
 
     app.innerHTML =
@@ -250,39 +312,34 @@
         : '<div class="empty">Nothing here yet. Save your first mistake above.</div>');
 
     $("#back").onclick = toSubject;
-    $("#ren").onclick = async () => {
+    $("#ren").onclick = () => {
       const name = (prompt("New folder name", folder.name) || "").trim();
       if (!name || name === folder.name) return;
-      const { error } = await sb.from("folders").update({ name }).eq("id", id).eq("username", user);
-      if (error) return fail(error, "Could not rename.");
+      Store.update("folders", id, { name });
       showFolder(id);
     };
-    $("#delf").onclick = async () => {
+    $("#delf").onclick = () => {
       if (!confirm('Delete the folder "' + folder.name + '" and all its mistakes?')) return;
-      const { error } = await sb.from("folders").delete().eq("id", id).eq("username", user);
-      if (error) return fail(error);
+      Store.remove("folders", id);
       toSubject();
     };
-    $("#mf").onsubmit = async (e) => {
+    $("#mf").onsubmit = (e) => {
       e.preventDefault();
       const content = $("#mc").value.trim();
       if (!content) return;
-      await withBusy($("#ma"), "Saving...", async () => {
-        const { error } = await sb.from("mistakes").insert({ folder_id: id, username: user, content, note: $("#mn").value.trim() || null });
-        if (error) return fail(error, "Could not save.");
-        showFolder(id);
-      });
+      Store.add("mistakes", { folder_id: id, content, note: $("#mn").value.trim() || null });
+      showFolder(id);
     };
     app.querySelectorAll(".mistake").forEach((card) => {
       const mid = card.dataset.id, item = items.find((z) => z.id === mid);
-      card.querySelector('[data-act="del"]').onclick = async () => {
-        const { error } = await sb.from("mistakes").delete().eq("id", mid).eq("username", user);
-        if (error) return fail(error);
+      card.querySelector('[data-act="del"]').onclick = () => {
+        Store.remove("mistakes", mid);
         showFolder(id);
       };
       const exBtn = card.querySelector('[data-act="explain"]'), box = card.querySelector(".explain");
       exBtn.onclick = () => withBusy(exBtn, "Thinking...", async () => {
         try {
+          if (!navigator.onLine) return toast("Explain needs internet.", true);
           const tpl = await getPrompt("explain");
           const text = item.content + (item.note ? "\nCorrect answer / note: " + item.note : "");
           let p = tpl.replaceAll("{{subject}}", subjName);
@@ -336,6 +393,7 @@
   }
 
   async function startQuiz(subject, btn) {
+    if (!navigator.onLine) return toast("Quiz needs internet.", true);
     const ids = Array.from(app.querySelectorAll(".chk input:checked")).map((x) => x.value);
     if (!ids.length) return toast("Pick at least one folder for the quiz.", true);
     const count = parseInt($("#qc").value === "custom" ? $("#qn").value : $("#qc").value, 10);
@@ -345,12 +403,11 @@
     const difficulty = diffMap[$("#qd").value] || "medium";
     await withBusy(btn, "Writing your quiz...", async () => {
       try {
-        const m = await sb.from("mistakes").select("content,note").in("folder_id", ids).eq("username", user)
-          .order("created_at", { ascending: false }).limit(40);
-        if (m.error) throw new Error("Could not load your mistakes.");
-        if (!m.data.length) throw new Error("The chosen folders have no mistakes yet.");
+        const rows = Store.d.mistakes.filter((x) => ids.includes(x.folder_id))
+          .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 40);
+        if (!rows.length) throw new Error("The chosen folders have no mistakes yet.");
         const tpl = await getPrompt("quiz_" + subject.field);
-        const list = m.data.map((x, i) => (i + 1) + ". " + x.content + (x.note ? " (correct answer / note: " + x.note + ")" : "")).join("\n");
+        const list = rows.map((x, i) => (i + 1) + ". " + x.content + (x.note ? " (correct answer / note: " + x.note + ")" : "")).join("\n");
         const rules = "\n\n---\nTask details added by the app. Follow the teacher's instructions above about language and style.\n" +
           "- Subject: " + subject.name + "\n- Number of questions: " + count + "\n- Difficulty: " + difficulty + "\n" +
           "- Every question has exactly 4 options and exactly one correct answer, plus a short explanation.\n" +
@@ -426,6 +483,7 @@
   /* ---------- admin prompts ---------- */
   async function showPrompts() {
     if (!isAdmin()) return showSubjects();
+    if (!navigator.onLine) { toast("Prompts need internet.", true); return showSubjects(); }
     renderBar("prompts");
     loading("Loading prompts...");
     const { data, error } = await sb.from("prompts").select("*").order("key");
@@ -445,5 +503,15 @@
   }
 
   /* ---------- start ---------- */
-  if (user) showSubjects(); else showLogin();
+  window.addEventListener("offline", () => toast("Offline. Changes are saved on this device."));
+  window.addEventListener("online", async () => {
+    if (!user) return;
+    if (await Store.sync()) { toast("Synced."); if ($("#ns")) showSubjects(); }
+  });
+
+  if (user) {
+    Store.open();
+    showSubjects();
+    Store.sync().then((ok) => { if (ok && $("#ns")) showSubjects(); });
+  } else showLogin();
 })();
