@@ -1,4 +1,4 @@
-const V = "mq-v1"; // با هر آپدیت سایت عدد رو بالا ببر
+const V = "mq-v2"; // با هر آپدیت سایت عدد رو بالا ببر
 const SHELL = ["./", "index.html", "style.css", "app.js", "config.js"];
 const CDN = ["https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"];
 
