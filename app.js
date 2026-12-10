@@ -4,6 +4,7 @@
   const cfg = window.APP_CONFIG || {};
   const app = document.getElementById("app");
   const ADMIN = "rasta1387";
+  const MAX_Q = 500; // most questions one quiz can have
 
   if (!cfg.SUPABASE_URL || cfg.SUPABASE_URL.includes("YOUR-")) {
     app.innerHTML = '<section class="card pad narrow"><h2>One more step</h2><p>Open <code>config.js</code> and paste your Supabase project URL and anon key.</p></section>';
@@ -13,8 +14,10 @@
   const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
 
   let user = localStorage.getItem("mq_user");
-  let adminPw = sessionStorage.getItem("mq_apw") || "";
-  if (user === ADMIN && !adminPw) user = null; // admin must re-enter the password each session
+  // admin password is now remembered on this device (stays signed in after closing the app)
+  let adminPw = localStorage.getItem("mq_apw") || sessionStorage.getItem("mq_apw") || "";
+  if (adminPw) localStorage.setItem("mq_apw", adminPw);
+  if (user === ADMIN && !adminPw) user = null;
   const isAdmin = () => user === ADMIN && !!adminPw;
 
   const $ = (s, el) => (el || document).querySelector(s);
@@ -127,6 +130,7 @@
   function logout() {
     if (Store.q.length && !confirm("Some changes are not synced yet and need internet. Log out anyway? They stay on this device.")) return;
     localStorage.removeItem("mq_user");
+    localStorage.removeItem("mq_apw");
     sessionStorage.removeItem("mq_apw");
     user = null; adminPw = "";
     showLogin();
@@ -169,7 +173,7 @@
       const { data, error } = await sb.rpc("admin_check", { p_username: name, p_password: pw });
       if (error) throw new Error("Could not check the admin password. Is the SQL installed?");
       if (!data) throw new Error("Wrong admin password.");
-      adminPw = pw; sessionStorage.setItem("mq_apw", pw);
+      adminPw = pw; localStorage.setItem("mq_apw", pw);
     } else {
       const { error } = await sb.from("app_users").upsert({ username: name }, { onConflict: "username", ignoreDuplicates: true });
       if (error) throw new Error("Could not reach the database. Check config.js and the SQL setup.");
@@ -243,6 +247,8 @@
     const mcount = (fid) => Store.d.mistakes.filter((m) => m.folder_id === fid).length;
     const folders = Store.d.folders.filter((x) => x.subject_id === id).sort((a, b) => a.created_at.localeCompare(b.created_at));
     const total = folders.reduce((a, x) => a + mcount(x.id), 0);
+    const fids = folders.map((f) => f.id);
+    const notYet = Store.d.mistakes.filter((m) => fids.includes(m.folder_id) && !m.times_asked).length;
 
     app.innerHTML =
       '<button class="btn small ghost" id="back">Back to subjects</button>' +
@@ -258,9 +264,11 @@
       '<section class="card pad" style="margin-top:1.5rem"><h3>Quiz</h3>' +
       (total
         ? '<div class="setup"><label>Difficulty<select id="qd"><option value="easy">Easy</option><option value="medium" selected>Medium</option><option value="hard">Hard</option><option value="mixed">Mixed</option></select></label>' +
-          '<label>Questions<select id="qc"><option>5</option><option selected>8</option><option>10</option><option>15</option><option>20</option><option value="custom">Type a number...</option></select></label>' +
-          '<label id="qcrow" hidden>Your number (1 to 30)<input id="qn" type="number" min="1" max="30" inputmode="numeric" placeholder="e.g. 12"></label>' +
-          '<label>Timer<select id="qt"><option value="0">No timer</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option></select></label></div>' +
+          '<label>Questions<select id="qc"><option>10</option><option>20</option><option selected>30</option><option>40</option><option>60</option><option>90</option><option value="all">One per mistake</option><option value="custom">Type a number...</option></select></label>' +
+          '<label id="qcrow" hidden>Your number (1 to ' + MAX_Q + ')<input id="qn" type="number" min="1" max="' + MAX_Q + '" inputmode="numeric" placeholder="e.g. 45"></label>' +
+          '<label>Questions per part<select id="qp"><option>10</option><option>15</option><option>20</option><option selected>30</option><option value="0">No parts</option></select></label>' +
+          '<label>Timer (per part)<select id="qt"><option value="0">No timer</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="20">20 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option></select></label></div>' +
+          '<p class="muted" style="margin:.25rem 0 .75rem">Mistakes that never came up, or that you keep getting wrong, are picked first. ' + notYet + " of " + total + " mistakes not quizzed yet.</p>" +
           '<p style="margin-bottom:.5rem"><strong>Folders in the quiz</strong></p>' +
           folders.map((x) => {
             const n = mcount(x.id);
@@ -307,6 +315,7 @@
         '<details class="card mistake" data-id="' + x.id + '"><summary><span class="sum">' + esc(x.content) + "</span></summary>" +
         '<div class="mbody"><div class="txt">' + esc(x.content) + "</div>" +
         (x.note ? '<div class="note">' + esc(x.note) + "</div>" : "") +
+        (x.times_asked ? '<p class="muted">Quizzed ' + x.times_asked + "× · wrong " + (x.times_wrong || 0) + "×</p>" : '<p class="muted">Not quizzed yet</p>') +
         '<div class="tools"><button class="btn small" data-act="explain">Explain</button><button class="btn small ghost" data-act="del">Delete</button></div>' +
         '<div class="explain" hidden></div></div></details>').join("")
         : '<div class="empty">Nothing here yet. Save your first mistake above.</div>');
@@ -392,92 +401,240 @@
     return qs;
   }
 
+  /* ---------- quiz building: split into parts and small AI requests ---------- */
+  const shuffle = (a) => { const b = a.slice(); for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
+  const splitEven = (arr, n) => { const out = Array.from({ length: n }, () => []); arr.forEach((x, i) => out[i % n].push(x)); return out; };
+  const spreadCount = (total, n) => Array.from({ length: n }, (_, i) => Math.floor(total / n) + (i < total % n ? 1 : 0));
+
+  // never-asked first, then the ones you get wrong most, then the ones not seen for a while
+  function pickMistakes(rows, count) {
+    const now = Date.now();
+    const score = (m) => {
+      const a = m.times_asked || 0;
+      if (!a) return 1000 + Math.random();
+      const wrongRate = (m.times_wrong || 0) / a;
+      const days = m.last_asked ? (now - Date.parse(m.last_asked)) / 864e5 : 60;
+      return wrongRate * 10 + Math.min(days, 60) / 6 + Math.random() * 2;
+    };
+    const take = Math.min(rows.length, Math.max(1, Math.round(count * 1.5))); // about 1-2 mistakes per question
+    return rows.map((m) => [score(m), m]).sort((a, b) => b[0] - a[0]).slice(0, take).map((x) => x[1]);
+  }
+
+  // synced through Supabase, so phone and iPad share the same stats
+  function recordStats(ids, ok) {
+    const now = new Date().toISOString();
+    (ids || []).forEach((id) => {
+      const m = Store.d.mistakes.find((x) => x.id === id);
+      if (!m) return;
+      Store.update("mistakes", id, { times_asked: (m.times_asked || 0) + 1, times_wrong: (m.times_wrong || 0) + (ok ? 0 : 1), last_asked: now });
+    });
+  }
+
+  async function runLimited(jobs, limit) {
+    const out = new Array(jobs.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        try { out[i] = await jobs[i](); } catch (e) { out[i] = null; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, worker));
+    return out;
+  }
+
+  async function askQuiz(ctx, mistakes, n) {
+    const list = mistakes.map((x, i) => "[" + (i + 1) + "] " + x.content + (x.note ? " (correct answer / note: " + x.note + ")" : "")).join("\n");
+    const rules = "\n\n---\nTask details added by the app. Follow the teacher's instructions above about language and style.\n" +
+      "- Subject: " + ctx.subject.name + "\n- Number of questions: exactly " + n + "\n- Difficulty: " + ctx.difficulty + "\n" +
+      "- EVERY mistake listed below must be tested by at least one question. If there are more mistakes than questions, combine related mistakes into one question. Do not skip any mistake.\n" +
+      "- Every question has exactly 4 options and exactly one correct answer, a short explanation, a short tip (the one key point the student must remember), and \"covers\": the numbers of the mistakes it tests.\n" +
+      "- Reply with ONLY valid JSON, no markdown and no extra text, in exactly this shape: " +
+      '[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"...","tip":"...","covers":[1,2]}] ' +
+      'where "answer" is the index (0 to 3) of the correct option.\n\nThe student\'s mistakes:\n' + list;
+    const prompt = ctx.tpl.replaceAll("{{subject}}", ctx.subject.name).replaceAll("{{count}}", String(n))
+      .replaceAll("{{difficulty}}", ctx.difficulty).replaceAll("{{mistakes}}", "the student's mistakes listed at the end") + rules;
+    for (let t = 0; t < 2; t++) {
+      try {
+        return parseQuiz(await askAI(prompt)).slice(0, n).map((q, k) => {
+          let ids = (Array.isArray(q.covers) ? q.covers : []).map((x) => mistakes[parseInt(x, 10) - 1]).filter(Boolean).map((m) => m.id);
+          if (!ids.length) ids = [mistakes[k % mistakes.length].id];
+          q._ids = Array.from(new Set(ids));
+          return q;
+        });
+      }
+      catch (e) { if (t === 1) throw e; }
+    }
+  }
+
+  async function buildPart(ctx, part) {
+    // small requests (about 10 questions / 12 mistakes each) so the AI never gets cut off
+    const nReq = Math.min(part.n, Math.max(Math.ceil(part.n / 10), Math.ceil(part.mistakes.length / 15)));
+    const groups = splitEven(part.mistakes, nReq).map((g) => (g.length ? g : part.mistakes));
+    const counts = spreadCount(part.n, nReq);
+    const results = await runLimited(groups.map((g, i) => () => askQuiz(ctx, g, counts[i])), 3);
+    const qs = results.filter(Array.isArray).flat();
+    if (!qs.length) throw new Error("The AI could not write this part. Please try again.");
+    return shuffle(qs);
+  }
+
   async function startQuiz(subject, btn) {
     if (!navigator.onLine) return toast("Quiz needs internet.", true);
     const ids = Array.from(app.querySelectorAll(".chk input:checked")).map((x) => x.value);
     if (!ids.length) return toast("Pick at least one folder for the quiz.", true);
-    const count = parseInt($("#qc").value === "custom" ? $("#qn").value : $("#qc").value, 10);
-    if (!Number.isInteger(count) || count < 1 || count > 30) return toast("Type a number of questions between 1 and 30.", true);
+    const all = Store.d.mistakes.filter((x) => ids.includes(x.folder_id));
+    if (!all.length) return toast("The chosen folders have no mistakes yet.", true);
+    const sel = $("#qc").value;
+    const count = sel === "all" ? Math.min(all.length, MAX_Q) : parseInt(sel === "custom" ? $("#qn").value : sel, 10);
+    if (!Number.isInteger(count) || count < 1 || count > MAX_Q) return toast("Type a number of questions between 1 and " + MAX_Q + ".", true);
+    const rows = shuffle(pickMistakes(all, count));
+    const partSize = parseInt($("#qp").value, 10) || count;
     const minutes = parseInt($("#qt").value, 10) || 0;
     const diffMap = { easy: "easy", medium: "medium", hard: "hard", mixed: "mixed (a blend of easy, medium and hard)" };
     const difficulty = diffMap[$("#qd").value] || "medium";
-    await withBusy(btn, "Writing your quiz...", async () => {
+
+    await withBusy(btn, "Preparing...", async () => {
       try {
-        const rows = Store.d.mistakes.filter((x) => ids.includes(x.folder_id))
-          .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 40);
-        if (!rows.length) throw new Error("The chosen folders have no mistakes yet.");
         const tpl = await getPrompt("quiz_" + subject.field);
-        const list = rows.map((x, i) => (i + 1) + ". " + x.content + (x.note ? " (correct answer / note: " + x.note + ")" : "")).join("\n");
-        const rules = "\n\n---\nTask details added by the app. Follow the teacher's instructions above about language and style.\n" +
-          "- Subject: " + subject.name + "\n- Number of questions: " + count + "\n- Difficulty: " + difficulty + "\n" +
-          "- Every question has exactly 4 options and exactly one correct answer, plus a short explanation.\n" +
-          "- Reply with ONLY valid JSON, no markdown and no extra text, in exactly this shape: " +
-          '[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"..."}] ' +
-          'where "answer" is the index (0 to 3) of the correct option.\n\nThe student\'s mistakes:\n' + list;
-        const prompt = tpl.replaceAll("{{subject}}", subject.name).replaceAll("{{count}}", String(count))
-          .replaceAll("{{difficulty}}", difficulty).replaceAll("{{mistakes}}", "the student's mistakes listed at the end") + rules;
-        let qs = null;
-        for (let t = 0; t < 2 && !qs; t++) {
-          try { qs = parseQuiz(await askAI(prompt)); } catch (err) { if (t === 1) throw new Error("The AI answer could not be read. Please try again."); }
-        }
-        runQuiz(subject.name, qs, () => showSubject(subject.id), minutes);
+        // part sizes: 30, 30, ..., then the rest
+        const sizes = [];
+        for (let left = count; left > 0; left -= partSize) sizes.push(Math.min(partSize, left));
+        // spread ALL mistakes over the parts, in proportion to each part's questions
+        let cum = 0;
+        const parts = sizes.map((n) => {
+          const a = Math.round(rows.length * cum / count); cum += n;
+          const b = Math.round(rows.length * cum / count);
+          let ms = rows.slice(a, b);
+          if (!ms.length) ms = shuffle(rows).slice(0, 10);
+          return { n, mistakes: ms, qs: null, job: null };
+        });
+        runSession({ subject, tpl, difficulty, minutes, parts });
       } catch (e) { fail(e); }
     });
   }
 
-  /* ---------- quiz ---------- */
-  function runQuiz(title, qs, back, minutes) {
-    let i = 0, score = 0, done = false, timerId = null;
-    const endAt = minutes ? Date.now() + minutes * 60000 : 0;
-    const stop = () => { if (timerId) { clearInterval(timerId); timerId = null; } };
-    const leave = () => { stop(); back(); };
-    const fmt = (ms) => { const t = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); };
-    const tick = () => {
-      const el = document.getElementById("timer");
-      if (!el) return stop(); // user left the quiz page
-      const left = endAt - Date.now();
-      el.textContent = fmt(left);
-      el.classList.toggle("low", left <= 60000);
-      if (left <= 0) { stop(); result(true); }
+  /* ---------- quiz session: parts one after another, review at the end ---------- */
+  function runSession(ctx) {
+    const parts = ctx.parts, pl = parts.length, wrong = [];
+    let score = 0, asked = 0, cur = 0;
+    const back = () => showSubject(ctx.subject.id);
+
+    const load = (i) => {
+      const p = parts[i];
+      if (!p) return null;
+      if (!p.job) p.job = buildPart(ctx, p).then((qs) => (p.qs = qs), (e) => { p.job = null; throw e; });
+      return p.job;
     };
-    const draw = () => {
-      if (i >= qs.length) return result();
-      const q = qs[i]; done = false;
-      app.innerHTML =
-        '<div class="row between"><button class="btn small ghost" id="qx">Quit quiz</button>' + (minutes ? '<span class="timer" id="timer" role="timer">' + fmt(endAt - Date.now()) + "</span>" : "") + '<span class="muted">' + esc(title) + "</span></div>" +
-        '<div class="progress" style="margin-top:1rem"><i style="width:' + (i / qs.length * 100) + '%"></i></div>' +
-        '<section class="card pad"><p class="muted">Question ' + (i + 1) + " of " + qs.length + "</p><h3>" + esc(q.question) + "</h3>" +
-        q.options.map((o, k) => '<button class="opt" data-k="' + k + '">' + esc(o) + "</button>").join("") +
-        '<div id="fbk"></div></section>';
-      $("#qx").onclick = leave;
-      app.querySelectorAll(".opt").forEach((b) => {
-        b.onclick = () => {
-          if (done) return; done = true;
-          const k = +b.dataset.k, ok = k === q.answer;
-          if (ok) score++;
-          app.querySelectorAll(".opt").forEach((x) => {
-            x.disabled = true;
-            if (+x.dataset.k === q.answer) x.classList.add("right");
-          });
-          if (!ok) b.classList.add("wrong");
-          $("#fbk").innerHTML = '<div class="fb"><strong>' + (ok ? "Correct." : "Not quite.") + "</strong> " + esc(q.explanation || "") +
-            '</div><div style="margin-top:1rem"><button class="btn primary" id="nx">' + (i + 1 === qs.length ? "See results" : "Next question") + "</button></div>";
-          $("#nx").onclick = () => { i++; draw(); };
-          $("#nx").focus();
+    const prefetch = (i) => { const j = load(i); if (j) j.catch(() => {}); };
+
+    async function openPart(i) {
+      cur = i;
+      renderBar("subjects");
+      app.innerHTML = '<div class="loading" id="qload">Writing ' + (pl > 1 ? "part " + (i + 1) + " of " + pl : "your quiz") + "...</div>";
+      try { await load(i); }
+      catch (e) {
+        if (!$("#qload")) return;
+        app.innerHTML = '<section class="card pad narrow" style="text-align:center"><p>' + esc(e.message) + "</p>" +
+          '<div class="row" style="justify-content:center"><button class="btn primary" id="rt">Try again</button><button class="btn" id="fin">Finish</button></div></section>';
+        $("#rt").onclick = () => openPart(i);
+        $("#fin").onclick = () => review();
+        return;
+      }
+      if (!$("#qload")) return; // user left while it was loading
+      prefetch(i + 1);
+      playPart(parts[i].qs);
+    }
+
+    function playPart(qs) {
+      let i = 0, done = false, partScore = 0, timerId = null;
+      const endAt = ctx.minutes ? Date.now() + ctx.minutes * 60000 : 0;
+      const stop = () => { if (timerId) { clearInterval(timerId); timerId = null; } };
+      const fmt = (ms) => { const t = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); };
+      const skipRest = () => {
+        for (let k = i + (done ? 1 : 0); k < qs.length; k++) { wrong.push({ q: qs[k], chosen: null }); asked++; }
+      };
+      const tick = () => {
+        const el = document.getElementById("timer");
+        if (!el) return stop();
+        const left = endAt - Date.now();
+        el.textContent = fmt(left);
+        el.classList.toggle("low", left <= 60000);
+        if (left <= 0) { stop(); skipRest(); partDone(true); }
+      };
+      const draw = () => {
+        if (i >= qs.length) return partDone();
+        const q = qs[i]; done = false;
+        app.innerHTML =
+          '<div class="row between"><button class="btn small ghost" id="qx">End quiz</button>' +
+          (ctx.minutes ? '<span class="timer" id="timer" role="timer">' + fmt(endAt - Date.now()) + "</span>" : "") +
+          '<span class="muted">' + esc(ctx.subject.name) + (pl > 1 ? " · Part " + (cur + 1) + "/" + pl : "") + "</span></div>" +
+          '<div class="progress" style="margin-top:1rem"><i style="width:' + (i / qs.length * 100) + '%"></i></div>' +
+          '<section class="card pad"><p class="muted">Question ' + (i + 1) + " of " + qs.length + "</p><h3>" + esc(q.question) + "</h3>" +
+          q.options.map((o, k) => '<button class="opt" data-k="' + k + '">' + esc(o) + "</button>").join("") +
+          '<div id="fbk"></div></section>';
+        $("#qx").onclick = () => {
+          if (!confirm("End the quiz and see your mistakes?")) return;
+          stop(); review();
         };
-      });
-      if (minutes && !timerId) timerId = setInterval(tick, 500);
-    };
-    const result = (timeUp) => {
-      stop();
-      const pct = Math.round(score / qs.length * 100);
-      app.innerHTML = '<section class="card pad narrow" style="text-align:center"><p class="muted">' + (timeUp ? "Time's up! " : "") + 'Your score</p><div class="score">' + score + "/" + qs.length + "</div>" +
-        "<p>" + (pct >= 80 ? "Strong work. These mistakes are getting fixed." : pct >= 50 ? "Getting there. Review the ones you missed and try again." : "Keep going. Repeating the quiz is the fastest way to fix these.") + "</p>" +
-        '<div class="row" style="justify-content:center"><button class="btn primary" id="again">Back to subject</button><button class="btn" id="fl">All subjects</button></div></section>';
-      $("#again").onclick = leave;
+        app.querySelectorAll(".opt").forEach((b) => {
+          b.onclick = () => {
+            if (done) return; done = true;
+            const k = +b.dataset.k, ok = k === q.answer;
+            asked++;
+            if (ok) { score++; partScore++; } else wrong.push({ q, chosen: k });
+            recordStats(q._ids, ok);
+            app.querySelectorAll(".opt").forEach((x) => {
+              x.disabled = true;
+              if (+x.dataset.k === q.answer) x.classList.add("right");
+            });
+            if (!ok) b.classList.add("wrong");
+            const last = i + 1 === qs.length;
+            $("#fbk").innerHTML = '<div class="fb"><strong>' + (ok ? "Correct." : "Not quite.") + "</strong> " + esc(q.explanation || "") +
+              '</div><div style="margin-top:1rem"><button class="btn primary" id="nx">' +
+              (!last ? "Next question" : cur + 1 < pl ? "Finish part" : "See results") + "</button></div>";
+            $("#nx").onclick = () => { i++; draw(); };
+            $("#nx").focus();
+          };
+        });
+        if (ctx.minutes && !timerId) timerId = setInterval(tick, 500);
+      };
+      const partDone = (timeUp) => {
+        stop();
+        if (cur + 1 >= pl) return review(timeUp);
+        app.innerHTML = '<section class="card pad narrow" style="text-align:center"><p class="muted">' + (timeUp ? "Time's up! " : "") +
+          "Part " + (cur + 1) + " of " + pl + ' done</p><div class="score">' + partScore + "/" + qs.length + "</div>" +
+          '<p class="muted">Total so far: ' + score + "/" + asked + " · " + (pl - cur - 1) + (pl - cur - 1 === 1 ? " part left" : " parts left") + "</p>" +
+          '<div class="row" style="justify-content:center"><button class="btn primary" id="np">Next part</button><button class="btn" id="fin">Finish and review mistakes</button></div></section>';
+        $("#np").onclick = () => openPart(cur + 1);
+        $("#fin").onclick = () => review();
+      };
+      draw();
+    }
+
+    function review(timeUp) {
+      renderBar("subjects");
+      const pct = asked ? Math.round(score / asked * 100) : 0;
+      const msg = pct >= 80 ? "Strong work. These mistakes are getting fixed." : pct >= 50 ? "Getting there. Read the tips below and try again." : "Keep going. Read the tips below; repeating the quiz is the fastest way to fix these.";
+      app.innerHTML =
+        '<section class="card pad narrow" style="text-align:center"><p class="muted">' + (timeUp ? "Time's up! " : "") + 'Your score</p><div class="score">' + score + "/" + asked + "</div><p>" + msg + "</p></section>" +
+        '<h3 style="margin-top:1.5rem">' + (wrong.length ? "Your mistakes in this quiz (" + wrong.length + ")" : "No mistakes this time 🎉") + "</h3>" +
+        (wrong.length ? '<p class="muted">Not saved anywhere. Leaving this page clears it.</p>' : "") +
+        wrong.map((w, k) => {
+          const q = w.q, tip = q.tip || q.explanation;
+          return '<section class="card pad" style="margin-top:.75rem"><p class="muted">' + (k + 1) + "</p><h3>" + esc(q.question) + "</h3>" +
+            "<p>" + (w.chosen == null ? "⏭ Skipped (time ran out)" : "❌ Your answer: " + esc(q.options[w.chosen])) + "</p>" +
+            "<p>✅ Correct: " + esc(q.options[q.answer]) + "</p>" +
+            (tip ? '<div class="fb">💡 ' + esc(tip) + "</div>" : "") +
+            (q.tip && q.explanation ? '<p class="muted" style="margin-top:.5rem">' + esc(q.explanation) + "</p>" : "") +
+            "</section>";
+        }).join("") +
+        '<div class="row" style="justify-content:center;margin-top:1.25rem"><button class="btn primary" id="again">Back to subject</button><button class="btn" id="fl">All subjects</button></div>';
+      $("#again").onclick = back;
       $("#fl").onclick = showSubjects;
-    };
-    draw();
+      window.scrollTo(0, 0);
+    }
+
+    openPart(0);
   }
 
   /* ---------- admin prompts ---------- */
