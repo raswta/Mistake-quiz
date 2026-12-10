@@ -5,6 +5,10 @@
   const app = document.getElementById("app");
   const ADMIN = "rasta1387";
   const MAX_Q = 500; // most questions one quiz can have
+  const APP_VERSION = "3"; // shown next to the site name; goes up with every update
+
+  const brand = document.querySelector(".brand");
+  if (brand) brand.insertAdjacentHTML("beforeend", ' <small style="font-size:.6em;opacity:.55;font-weight:600">v' + APP_VERSION + "</small>");
 
   if (!cfg.SUPABASE_URL || cfg.SUPABASE_URL.includes("YOUR-")) {
     app.innerHTML = '<section class="card pad narrow"><h2>One more step</h2><p>Open <code>config.js</code> and paste your Supabase project URL and anon key.</p></section>';
